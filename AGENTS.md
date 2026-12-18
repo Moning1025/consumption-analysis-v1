@@ -36,3 +36,16 @@ Triage 沿用默认五角色，标签字符串与角色同名：`needs-triage` /
 ### Domain docs
 
 **multi-context** — 根目录一份 `GLOSSARY-MAP.md` 指向各子项目自己的 `GLOSSARY.md`（子项目各一份），ADR 分系统级与上下文级两处。See `docs/agents/domain.md`.
+
+---
+
+## 外部开发 agent 接手规则（WorkBuddy 工作线，2026-12-18 起）
+
+第三条工作线：**WorkBuddy（外部开发 agent）负责功能开发**；沫宁鱼（主线）负责**审查与推送**。
+
+- **上岗必读**：`docs/HANDOFF_TO_WORKBUDDY.md`（五条铁律 + 环境事实 + 交付协议）。
+- **只 commit，不 push**。推送权在审查方。理由：push 是不可逆分界线（本地 commit 可 `reset`，远端只能 `revert`）。
+- **每完成一个功能**：①本地 commit（一个功能一个 commit，不混文档与代码）②在 `docs/WORKLOG.md` 追加一条记录（9 项格式，模板在文件里）③`docs/ARCHITECTURE.md` 第 10 章追加一行 ④**停下来等审查**，把 WORKLOG 编号报告给沫宁。
+- **禁区文件**：`bridge_api.py` / `main.py` / `web/index.html` / `auth/` 的改动必须在 WORKLOG 单独列理由，审查方逐行看。
+- **回退基线**：tag `backup/pre-workbuddy-20261218`（接手前的冻结版本）。若改崩，审查方执行 `git reset --hard backup/pre-workbuddy-20261218` 即可回到接手前。
+- **不许顺手改别人的 bug**：发现了就写进 WORKLOG 的「已知问题」，等审查方决定。

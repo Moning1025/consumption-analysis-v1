@@ -111,6 +111,7 @@ def initialize_schema(schema_file_path=None, database_path=None):
             project_root / "schema_v4.sql",
             project_root / "schema_v5.sql",
             project_root / "schema_v6.sql",
+            project_root / "schema_v7.sql",
         ]
 
     existing = [path for path in schema_paths if path.exists()]

@@ -92,12 +92,12 @@
 
 | # | 阶段 | 工时 | 一句话目标 | 预判卡 |
 |---|---|---|---|---|
-| S2-1a | 高德 POI 接入 | 1.5 周 | 真实商家点位进库，幂等可重跑，采集广度优先 | A 档 ✅ 代码已交付 |
-| S2-1b | 省市开放数据平台 / 统计年鉴接入 | 1 周 | 区县级需求进库（拿不到就退省市级月度 + 年鉴手工导入），与 POI 供给对齐算蓝海/红海 | A 档 |
-| S2-1c | 本地交易流水导入（Olist） | 0.5 周 | 10 万条真实订单映射进 `consumption_record` | A 档 |
-| S2-1d | 空间活力与人口底盘接入（灯光 + 人口栅格） | 1 周 | 每个 POI 网格有"人口分母"和"经济活力代理"，蓝海算法不再是 POI 自己比自己 | A 档 |
-| S2-2 | 地域归一化 | 1 周 | "未知区域"清零，覆盖率 ≥ 95% | A 档 |
-| S3 | Pandas 清洗 | 1.5 周 | 7 阶段清洗流水线真实跑通 + 执行账本 | B 档 |
+| S2-1a | 高德 POI 接入 | 1.5 周 | 真实商家点位进库，幂等可重跑，采集广度优先 | A 档 ✅ |
+| S2-1b | 省市开放数据平台 / 统计年鉴接入 | 1 周 | 区县级需求进库（拿不到就退省市级月度 + 年鉴手工导入），与 POI 供给对齐算蓝海/红海 | A 档 ✅ |
+| S2-1c | 本地交易流水导入（Olist） | 0.5 周 | 10 万条真实订单映射进 `consumption_record` | A 档 ✅ |
+| S2-1d | 空间活力与人口底盘接入（灯光 + 人口栅格） | 1 周 | 每个 POI 网格有"人口分母"和"经济活力代理"，蓝海算法不再是 POI 自己比自己 | A 档 ✅ |
+| S2-2 | 地域归一化 | 1 周 | "未知区域"清零，覆盖率 ≥ 95% | A 档 ✅ |
+| S3 | Pandas 清洗 | 1.5 周 | 7 阶段清洗流水线真实跑通 + 执行账本 | B 档 🚧 进行中 |
 | S4 | 前端真实绑定 | 1 周 | 地图/看板读真数据，杀静态 JSON，视觉升级 | A 档 |
 | S5 | MySQL 双后端 | 2 周 | 同口径数据双库可校验一致 | B 档 |
 | S6 | MySQL 优化 | 1 周 | EXPLAIN 前后对比有数字 | B 档 |
@@ -663,6 +663,38 @@ job_run.status = succeeded，job_event 条数 ≥ 7
 
 **预估工时**：1.5 周。
 
+#### ✅ 实际落地（2026-11-15，首版骨架）
+
+与上面计划的三处差异（已记入 §9 偏差记录）：
+
+| 项 | 计划 | 实际 |
+|---|---|---|
+| 结果表 | `cleaned_record`（逐行存） | `grid_consumption_wide`（按网格聚合存）+ `cleaning_batch_log`（账本） |
+| 中间表 | `cleaning_run` + `cleaned_record` | 不建中间表，流水在内存里过 7 阶段 |
+| 金额口径 | `total_consumption` 一列 | `total_consumption` 与 `olist_consumption` **分列** |
+
+**7 个阶段纯函数**（`pipeline/cleaning_steps.py`，签名统一 `(ledger, rows, ...) -> list[dict]`）：
+
+| # | 函数 | 干什么 | 真机耗时（112,101 行） |
+|---|---|---|---|
+| 1 | `stage_ingest` | 读源表 → 统一成规范化 dict，UTF-8 乱码 `\ufffd` 截断 | 46.6 ms |
+| 2 | `stage_deduplicate` | 按 `(source_kind, external_id)` 去重，保留首条 | 83.6 ms |
+| 3 | `stage_impute` | 空品类填「未分类」、空商户填「未知商户」（修补不计丢弃） | 96.9 ms |
+| 4 | `stage_align` | 拆 "City, ST" 为 `city_name_br/state_code_br`、日期/金额转类型 | 2331.9 ms |
+| 5 | `stage_fuse` | 调第三层 `map_olist_to_grid` 落到 `grid_id` | 待第三层 |
+| 6 | `stage_validate` | 金额区间、日期区间、grid_id 必须在网格池里 | 待第三层 |
+| 7 | `stage_output` | 按 `grid_id` 聚合（总消费/订单数/客单价/POI/人口/灯光/路网） | 待第三层 |
+
+**执行账本两层**：
+- `StageLedger`：每阶段独立的 进 / 出 / 丢 / 补 / 耗时，`close()` 时校验 `rows_in == rows_out + dropped`，不守恒直接抛 `LedgerError`（宁可整批失败，也不留一本假账）。
+- `RunLedger`：总账 + 各阶段计时（`stage_timings_json`）+ 丢弃原因分布（`drop_reasons_json`），`finish()` 再校验一次总账。
+
+**第三层待填（老大自己写）**：`map_olist_to_grid(rows, grid_pool)`，输入 112,101 行 Olist + 66,720 个成都网格，输出必须每行带 `grid_id`；做不到映射的行必须走 `ledger.drop(...)` 说清原因，不许静默丢。
+
+**真机 dry-run 实测（前四阶段）**：读入 112,101 → 丢 **0** → 账本平（112,101 = 112,101 + 0）。
+
+> **"丢 0 条"不是账本失效，反而是数据质量的证据。** 真正丢数据的地方在入口处，且每一次都留了账：年鉴导入 22 行里剔掉 1 行"四川省"汇总行、Olist 导入跳过 549 条 canceled/unavailable 订单、地域归一化把 5 条"未知区域"补成标准区划码。**执行账本的价值不是"能丢多少"，而是"丢掉的每一条都查得到原因"。**
+
 ---
 
 ### S4 · 前端真实绑定（1 周）
@@ -962,10 +994,10 @@ ARCHITECTURE 第 10 章变更记录条数：<n>（应 ≥ 9）
 | # | 阶段 | 工时 | 关键产出文件 | 验收脚本 | 打勾 |
 |---|---|---|---|---|---|
 | S2-1a | 高德 POI 接入 | 1.5 周 | `schema_v3.sql`（poi_merchant/poi_fetch_batch/poi_fetch_log）、`datasource/amap_adapter.py`、`scripts/fetch_amap_poi.py` | `verify_s2_1a.py` | ✅ |
-| S2-1b | 省市开放数据平台 / 统计年鉴接入 | 1 周 | `schema_v4.sql`（region_consumption_monthly）、`datasource/sc_stats_adapter.py`、`datasource/sc_commerce_adapter.py`、`scripts/fetch_region_consumption.py`、`scripts/import_yearbook.py` | `verify_s2_1b.py` | ☐ |
-| S2-1c | 本地交易流水导入（Olist） | 0.5 周 | `scripts/import_olist.py`、`schema_v6.sql`（`olist_import_log` + 唯一索引）、`consumption_record` 补 `external_id`/`region_profile` | `verify_s2_1c.py` | ☑ |
-| S2-1d | 空间活力与人口底盘（灯光 + 人口栅格） | 1 周 | `schema_v5.sql`（spatial_grid/raster_fetch_log）、`datasource/raster_adapter.py`、`scripts/fetch_raster_vitality.py`、`scripts/attach_poi_to_grid.py` | `verify_s2_1d.py` | ☐ |
-| S2-2 | 地域归一化 | 1 周 | `datasource/region_normalizer.py`、`scripts/backfill_region.py`、`region_dict`/`region_alias` | `verify_s2_2.py` | ☐ |
+| S2-1b | 省市开放数据平台 / 统计年鉴接入 | 1 周 | 实际落地：`schema_v4.sql`（`region_consumption_yearly` / `yearbook_import_log`）、`datasource/region_codes.py`（区划码表 + bbox）、`scripts/stats_yearbook_importer.py` | `verify_s2_1b.py` | ✅ |
+| S2-1c | 本地交易流水导入（Olist） | 0.5 周 | `scripts/import_olist.py`、`schema_v6.sql`（`olist_import_log` + 唯一索引）、`consumption_record` 补 `external_id`/`region_profile` | `verify_s2_1c.py` | ✅ |
+| S2-1d | 空间活力与人口底盘（灯光 + 人口栅格） | 1 周 | 实际落地：`schema_v5.sql`（`grid_metrics` / `grid_build_log`）、`datasource/raster_adapter.py`、`datasource/coord_transform.py`、`scripts/grid_metrics_builder.py` | `verify_s2_1d.py` | ✅ |
+| S2-2 | 地域归一化 | 1 周 | 实际落地：`datasource/region_normalizer.py`、`scripts/clean_regions.py` | `verify_s2_2.py` | ✅ |
 | S3 | Pandas 清洗（含执行账本） | 1.5 周 | `pipeline/cleaning_steps.py`、`pipeline/cleaning_job.py`、`cleaning_run`/`cleaned_record` | `verify_s3.py` | ☐ |
 | S4 | 前端真实绑定 + 视觉升级 | 1 周 | `store/spatial_read.py`、`web/index.html`（数据源段 + CSS 变量段）、`web/vendor/*`、`web/geo/*` | `verify_s4.py` | ☐ |
 | S5 | MySQL 双后端 | 2 周 | `store/mysql_conn.py`、`store/migrate_to_mysql.py`、`pipeline/etl_load.py` | `verify_s5.py` | ☐ |
@@ -1052,3 +1084,4 @@ ARCHITECTURE 第 10 章变更记录条数：<n>（应 ≥ 9）
 | 2026-11-12 | 全局 | 维度由「空间 + 流水」扩为「**空间 + 人口 + 灯光 + 流水 + 宏观**」五维；新增 **S2-1d**（1 周），插在 S2-1c 与 S2-2 之间；总工时 11.5 → **12.5 周** | 只有 POI 数量是"分子"，缺人口这个"分母"和灯光这个"活力权重"，蓝海红海退回数店铺；评审会问"密度怎么算" | 已新增 S2-1d 全章；总表 10 行 → 11 行；§6 补降级项与"压回 12 周"两条待老大点头的办法 |
 | 2026-11-12 | S2-1b / 全局 | 大众点评、美团爬虫**明确放弃**，改用高德 POI 的 `biz_ext.rating` / `cost` 作消费质量代理 | 合规风险（违反平台条款、数据不可二次分发）+ 反爬成本高；而高德 POI 已在库、可复现 | 已写入 S2-1b 选型与预判卡；实测本地 100 条 POI 的 `biz_ext`/`rating`/`cost` 覆盖率均为 100/100 |
 | 2026-11-15 | S2-1c | 三处落地口径与计划不同：①金额**只取 `price` 不含 `freight_value`**；②幂等键改为 `external_id = order_id:order_item_id` + `(source_kind, external_id)` 唯一索引，不再单独建两列；③**不建** `datasource/olist_category_map.py` 中文映射表，改用数据集自带的 71 条葡英译名表 | ①运费是履约成本，算进消费额会让客单价被包邮策略污染；②一个字符串键比两列复合键更省索引、也让非 Olist 数据（本地 5 条）能共用同一条幂等通道；③官方译名比手写 40 条中文映射更可靠、少一个维护文件 | 已按实测重写 S2-1c 章节（含 10/10 PASS 实测表）；`consumption_record` 两列改由 `ensure_consumption_record_columns()` 幂等补，不写进 `schema_v6.sql` |
+| 2026-11-15 | S3 | ①不建 `cleaning_run`/`cleaned_record` 两张中间表，改为 `grid_consumption_wide`（结果）+ `cleaning_batch_log`（账本）两张；②宽表把 `total_consumption` 与 `olist_consumption` **分列存**；③账本守恒口径明确为**流水行数**（`input = output + dropped`），网格数是另一个数字，两者不混进同一个等式 | ①中间表会把 11 万行清洗结果再存一份，纯浪费磁盘且没有查询价值，评审看到只会问"为什么存两份"；②巴西订单算进成都消费是伪造数据，分列存+前端可切"只看真实本地流水"才守得住口径；③112,101 行流水可能只落进几百个网格，混口径会让守恒等式永远不平 | 已建 `schema_v7.sql`；`pipeline/cleaning_steps.py` 前四阶段真机 dry-run 通过（112,101 行 / 丢 0 / 账本平） |
